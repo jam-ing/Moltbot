@@ -6,6 +6,7 @@ import {
 import type { ModelAliasIndex } from "../../agents/model-selection.js";
 import { resolveSandboxRuntimeStatus } from "../../agents/sandbox.js";
 import type { MoltbotConfig } from "../../config/config.js";
+import { readConfigFileSnapshot, writeConfigFile } from "../../config/io.js";
 import { type SessionEntry, updateSessionStore } from "../../config/sessions.js";
 import type { ExecAsk, ExecHost, ExecSecurity } from "../../infra/exec-approvals.js";
 import { enqueueSystemEvent } from "../../infra/system-events.js";
@@ -57,6 +58,45 @@ function resolveExecDefaults(params: {
     node:
       (params.sessionEntry?.execNode as string | undefined) ?? agentExec?.node ?? globalExec?.node,
   };
+}
+
+/**
+ * Persists the thinking level default to the agent's config entry.
+ * This ensures the thinking level persists across session resets for the same agent.
+ */
+async function persistAgentThinkingDefault(agentId: string, thinkLevel: ThinkLevel): Promise<void> {
+  try {
+    const snapshot = await readConfigFileSnapshot();
+    if (!snapshot.valid || !snapshot.config) return;
+
+    const cfg = snapshot.config;
+    const agents = cfg.agents?.list;
+    if (!Array.isArray(agents)) return;
+
+    const agentIndex = agents.findIndex(
+      (a) => a && typeof a === "object" && a.id?.toLowerCase() === agentId.toLowerCase(),
+    );
+    if (agentIndex === -1) return;
+
+    const agent = agents[agentIndex];
+    if (!agent) return;
+
+    // Skip if already set to the same value
+    if (agent.thinkingDefault === thinkLevel) return;
+    // Skip if setting to "off" and there's no existing thinkingDefault (no change needed)
+    if (thinkLevel === "off" && !agent.thinkingDefault) return;
+
+    // Update the agent's thinkingDefault
+    if (thinkLevel === "off") {
+      delete agent.thinkingDefault;
+    } else {
+      agent.thinkingDefault = thinkLevel;
+    }
+
+    await writeConfigFile(cfg);
+  } catch {
+    // Config persistence is best-effort; don't fail the directive handling
+  }
 }
 
 export async function handleDirectiveOnly(params: {
@@ -304,9 +344,13 @@ export async function handleDirectiveOnly(params: {
   if (directives.hasThinkDirective && directives.thinkLevel) {
     if (directives.thinkLevel === "off") delete sessionEntry.thinkingLevel;
     else sessionEntry.thinkingLevel = directives.thinkLevel;
+    // Persist to agent config so it survives session resets
+    await persistAgentThinkingDefault(activeAgentId, directives.thinkLevel);
   }
   if (shouldDowngradeXHigh) {
     sessionEntry.thinkingLevel = "high";
+    // Also persist the downgraded level
+    await persistAgentThinkingDefault(activeAgentId, "high");
   }
   if (directives.hasVerboseDirective && directives.verboseLevel) {
     applyVerboseOverride(sessionEntry, directives.verboseLevel);
